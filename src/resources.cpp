@@ -9,6 +9,7 @@
 #include <nvutils/spirv.hpp>
 #include <nvvk/barriers.hpp>
 #include <nvvk/formats.hpp>
+#include <nvvk/gbuffers.hpp>
 #include <nvvk/mipmaps.hpp>
 #include <nvvk/pipeline.hpp>
 

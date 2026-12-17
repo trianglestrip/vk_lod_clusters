@@ -4,6 +4,7 @@
  */
 
 #include <volk.h>
+#include <fmt/format.h>
 
 #include "renderer_raytrace_clusters_lod.hpp"
 
