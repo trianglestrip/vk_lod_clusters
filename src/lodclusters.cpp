@@ -57,6 +57,12 @@ LodClusters::LodClusters(const Info& info)
                                 &m_tweak.autoResetTimersDelay);
   m_info.parameterRegistry->add({"memoryreportframes", "log a memory report every N frames. 0 disabled (default)"},
                                 &m_memoryReportInterval);
+  m_info.parameterRegistry->add({"framebudget",
+                                 "adapt streaming load/transfer quotas to the measured frame time with an AIMD controller. "
+                                 "default true"},
+                                &m_useFrameBudget);
+  m_info.parameterRegistry->add({"framebudgetfps", "target fps of the adaptive streaming budget. default 60"},
+                                &m_frameBudgetTargetFps);
   m_info.parameterRegistry->add({"supersample", "render resolution: 1 none, 2 doubles each dimension, or a target height like 1080. default 2"},
                                 &m_tweak.supersample);
   m_info.parameterRegistry->add({"debugui", "show the debug window with shader readback values"}, &m_showDebugUI);
@@ -121,6 +127,9 @@ LodClusters::LodClusters(const Info& info)
                                 &m_sceneConfig.enabledAttributes);
   m_info.parameterRegistry->add({"multimaterials", "allow a mesh to have multiple materials. default false"},
                                 &m_sceneConfig.enableMultiMaterials);
+  m_info.parameterRegistry->add({"contentdedup",
+                                 "deduplicate glTF meshes by vertex/index content instead of accessor pointers. default false"},
+                                &m_sceneConfig.contentDedup);
   m_info.parameterRegistry->add({"loderrormergeprevious", "lod error propagation: scales the previous error in max(previous * factor, error). >= 1, default 1.5"},
                                 &m_sceneConfig.lodErrorMergePrevious);
   m_info.parameterRegistry->add({"loderrormergeadditive", "lod error propagation: adds this much of the current error after the maximum. default 0"},
@@ -214,6 +223,8 @@ LodClusters::LodClusters(const Info& info)
                                 &m_streamingConfig.maxPerFrameLoadRequests);
   m_info.parameterRegistry->add({"maxframeunloadrequests", "maximum group unloads per frame. default 1024"},
                                 &m_streamingConfig.maxPerFrameUnloadRequests);
+  m_info.parameterRegistry->add({"sortloads", "sort each completed batch of streaming load requests coarse-LOD first. default true"},
+                                &m_streamingConfig.sortLoadsByLodLevel);
   m_info.parameterRegistry->add({"streamingunloadthreshold", "only unload above this memory load factor, 0 to 0.75. default 0"},
                                 &m_frameConfig.streamingUnloadThreshold);
   m_info.parameterRegistry->add({"streamingagethreshold", "unload groups traversal has not used for this many frames. default 16"},
@@ -2302,6 +2313,57 @@ void LodClusters::updateCameraPath(double time)
 void LodClusters::onRender(VkCommandBuffer cmd)
 {
   double time = m_clock.getSeconds();
+
+  // adaptive streaming budget: feed the measured wall-clock frame time into the AIMD controller
+  // and hand the resulting per-frame quotas to the streaming manager. Disabled in headless mode,
+  // where deterministic sequences and benchmarks rely on the static streaming limits.
+  {
+    const bool useBudget = m_useFrameBudget && !m_app->isHeadless();
+    const float sceneSize = m_frameConfig.frameConstants.sceneSize;
+    bool        cameraMoved = false;
+    bool        cameraJumped = false;
+    if(m_info.cameraManipulator)
+    {
+      const glm::vec3 camEye = m_info.cameraManipulator->getCamera().eye;
+      if(m_hasLastCameraEye && sceneSize > 0.0f)
+      {
+        const float moved = glm::distance(camEye, m_lastCameraEye);
+        cameraMoved       = moved > sceneSize * 1e-5f;
+        cameraJumped      = moved > sceneSize * 0.25f;
+      }
+      m_lastCameraEye    = camEye;
+      m_hasLastCameraEye = true;
+    }
+
+    fvm::FrameBudgetConfig budgetConfig = m_frameBudget.config();
+    if(budgetConfig.targetFps != m_frameBudgetTargetFps)
+    {
+      budgetConfig.targetFps = m_frameBudgetTargetFps;
+      m_frameBudget.setConfig(budgetConfig);
+    }
+
+    if(useBudget)
+    {
+      if(m_lastRenderTime > 0.0 && time > m_lastRenderTime)
+      {
+        m_frameBudget.update(float((time - m_lastRenderTime) * 1000.0), cameraMoved);
+      }
+      if(cameraJumped)
+      {
+        m_frameBudget.onCameraJump();
+      }
+      if(m_renderScene)
+      {
+        const fvm::FrameBudgetState& budget = m_frameBudget.state();
+        m_renderScene->sceneStreaming.setRuntimeBudget(budget.loadQuota, budget.transferQuotaBytes);
+      }
+    }
+    else if(m_renderScene)
+    {
+      m_renderScene->sceneStreaming.setRuntimeBudget(0, 0);
+    }
+    m_lastRenderTime = time;
+  }
 
   {
     const Resources::FrameBuffer& fb = m_resources.m_frameBuffer;

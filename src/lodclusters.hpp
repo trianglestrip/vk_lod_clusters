@@ -18,6 +18,7 @@
 
 #include "renderer.hpp"
 #include "camera_path.hpp"
+#include "frame_budget.hpp"
 #include "frame_capture.hpp"
 #include "scene_streaming_vis.hpp"
 
@@ -240,6 +241,14 @@ private:
 
   nvgui::EnumRegistry       m_ui;
   nvutils::PerformanceTimer m_clock;
+
+  // adaptive streaming budget, see frame_budget.hpp
+  fvm::FrameBudgetController m_frameBudget;
+  double                     m_lastRenderTime       = -1.0;
+  bool                       m_useFrameBudget       = true;
+  float                      m_frameBudgetTargetFps = 60.0f;
+  bool                       m_hasLastCameraEye     = false;
+  glm::vec3                  m_lastCameraEye        = glm::vec3(0.0f);
 
   bool m_reloadShaders    = false;
   bool m_revealTonemapper = false;

@@ -4,6 +4,9 @@
  */
 
 #include <float.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <string>
 #include <regex>
@@ -209,6 +212,160 @@ static const uint64_t FNV_PRIME        = 0x100000001b3ULL;
 static uint64_t hashByteFNV(uint64_t hash, uint8_t value)
 {
   return (hash ^ uint64_t(value)) * FNV_PRIME;
+}
+
+// Content hashing for `SceneConfig::contentDedup`, which identifies geometries by their
+// accessor data instead of by accessor pointer. Values are normalized through cgltf's
+// conversion helpers first (integer/normalized components become floats, index components
+// become uint32), so equal decoded data hashes equally regardless of how it is stored.
+// A domain byte keeps the float and index value spaces apart, the same accessor could
+// theoretically be referenced as both.
+static const uint8_t FNV_DOMAIN_FLOAT = 0xf1;
+static const uint8_t FNV_DOMAIN_INDEX = 0x1d;
+// fixed constants for missing accessors, a finalized data hash practically never equals these
+static const uint64_t FNV_NULL_FLOAT = 0x6e756c6c666c6f61ULL;  // "nullfloa"
+static const uint64_t FNV_NULL_INDEX = 0x6e756c6c696e6478ULL;  // "nullindx"
+
+static uint64_t hashU32FNV(uint64_t hash, uint32_t value)
+{
+  for(uint32_t i = 0; i < 4; i++)
+  {
+    hash = hashByteFNV(hash, uint8_t(value >> (i * 8)));
+  }
+  return hash;
+}
+
+static uint64_t hashU64FNV(uint64_t hash, uint64_t value)
+{
+  for(uint32_t i = 0; i < 8; i++)
+  {
+    hash = hashByteFNV(hash, uint8_t(value >> (i * 8)));
+  }
+  return hash;
+}
+
+// avalanche the final state (splitmix64 finalizer), and never return 0
+static uint64_t finalizeHashFNV(uint64_t hash)
+{
+  hash ^= hash >> 30;
+  hash *= 0xbf58476d1ce4e5b9ULL;
+  hash ^= hash >> 27;
+  hash *= 0x94d049bb133111ebULL;
+  hash ^= hash >> 31;
+  return hash ? hash : 1;
+}
+
+// Accessors that live in an EXT_meshopt_compression buffer view can only be decoded after
+// `loadCompressedViewsGLTF` ran, which happens after the dedup pass. Reading them through the
+// accessor helpers would interpret compressed bytes as elements, so they keep pointer identity.
+static bool accessorIsMeshoptCompressedGLTF(const cgltf_accessor* accessor)
+{
+  if(accessor->buffer_view && accessor->buffer_view->has_meshopt_compression)
+  {
+    return true;
+  }
+  if(accessor->is_sparse)
+  {
+    if(accessor->sparse.indices_buffer_view && accessor->sparse.indices_buffer_view->has_meshopt_compression)
+    {
+      return true;
+    }
+    if(accessor->sparse.values_buffer_view && accessor->sparse.values_buffer_view->has_meshopt_compression)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// FNV-1a over the accessor's decoded float values, including element and component count.
+// Sparse accessors are unpacked through cgltf, which applies the sparse overrides. The stack
+// scratch only holds the attributes the loader consumes; wider types keep pointer identity.
+static uint64_t hashFloatAccessorFNV(const cgltf_accessor* accessor)
+{
+  if(!accessor)
+  {
+    return FNV_NULL_FLOAT;
+  }
+
+  const size_t componentCount = cgltf_num_components(accessor->type);
+  const size_t readComponents = std::min<size_t>(componentCount, 4);
+
+  uint64_t hash = hashByteFNV(FNV_OFFSET_BASIS, FNV_DOMAIN_FLOAT);
+  hash          = hashU64FNV(hash, uint64_t(accessor->count));
+  hash          = hashU64FNV(hash, uint64_t(componentCount));
+
+  if(!accessorIsMeshoptCompressedGLTF(accessor) && readComponents == componentCount)
+  {
+    if(accessor->is_sparse)
+    {
+      std::vector<float> values(size_t(accessor->count) * componentCount);
+      if(cgltf_accessor_unpack_floats(accessor, values.data(), values.size()) == values.size())
+      {
+        for(float value : values)
+        {
+          uint32_t bits;
+          memcpy(&bits, &value, sizeof(bits));
+          hash = hashU32FNV(hash, bits);
+        }
+        return finalizeHashFNV(hash);
+      }
+    }
+    else if(accessor->buffer_view && cgltf_buffer_view_data(accessor->buffer_view))
+    {
+      float tmp[4] = {};
+      bool  valid  = true;
+      for(cgltf_size i = 0; i < accessor->count; i++)
+      {
+        if(!cgltf_accessor_read_float(accessor, i, tmp, readComponents))
+        {
+          valid = false;
+          break;
+        }
+        for(size_t c = 0; c < readComponents; c++)
+        {
+          uint32_t bits;
+          memcpy(&bits, &tmp[c], sizeof(bits));
+          hash = hashU32FNV(hash, bits);
+        }
+      }
+      if(valid)
+      {
+        return finalizeHashFNV(hash);
+      }
+    }
+  }
+
+  // data we cannot read canonically falls back to pointer identity, which is the dedup
+  // behavior the pointer based identifier has for these accessors
+  hash = hashU64FNV(hash, uint64_t(reinterpret_cast<uintptr_t>(accessor)));
+  return finalizeHashFNV(hash);
+}
+
+// FNV-1a over the accessor's indices as uint32, including the index count. Sparse index
+// accessors are not supported by cgltf (nor by this loader) and keep pointer identity.
+static uint64_t hashIndexAccessorFNV(const cgltf_accessor* accessor)
+{
+  if(!accessor)
+  {
+    return FNV_NULL_INDEX;
+  }
+
+  uint64_t hash = hashByteFNV(FNV_OFFSET_BASIS, FNV_DOMAIN_INDEX);
+  hash          = hashU64FNV(hash, uint64_t(accessor->count));
+
+  if(!accessor->is_sparse && !accessorIsMeshoptCompressedGLTF(accessor) && accessor->buffer_view
+     && cgltf_buffer_view_data(accessor->buffer_view))
+  {
+    for(cgltf_size i = 0; i < accessor->count; i++)
+    {
+      hash = hashU32FNV(hash, uint32_t(cgltf_accessor_read_index(accessor, i)));
+    }
+    return finalizeHashFNV(hash);
+  }
+
+  hash = hashU64FNV(hash, uint64_t(reinterpret_cast<uintptr_t>(accessor)));
+  return finalizeHashFNV(hash);
 }
 
 // The material of a mesh's primitive, glTF's "no material" maps to the default slot 0.
@@ -586,6 +743,24 @@ Scene::Result Scene::loadGLTF(ProcessingInfo& processingInfo, const std::filesys
     std::unordered_map<std::string, uint32_t> mapMaterialSetToID;
     bool                                      exceededMaxLocals = false;
 
+    // `contentDedup` hashes each accessor at most once per load call. The identifier must be
+    // identical between the preprocessing pass and the real load pass; canonical content
+    // hashing guarantees that, accessor pointers are not stable across passes.
+    std::unordered_map<const cgltf_accessor*, uint64_t> floatAccessorHashes;
+    std::unordered_map<const cgltf_accessor*, uint64_t> indexAccessorHashes;
+
+    auto contentHashOf = [&](const cgltf_accessor* accessor, bool isIndex) -> uint64_t {
+      std::unordered_map<const cgltf_accessor*, uint64_t>& cache = isIndex ? indexAccessorHashes : floatAccessorHashes;
+      auto                                                 it    = cache.find(accessor);
+      if(it != cache.end())
+      {
+        return it->second;
+      }
+      uint64_t hash = isIndex ? hashIndexAccessorFNV(accessor) : hashFloatAccessorFNV(accessor);
+      cache.emplace(accessor, hash);
+      return hash;
+    };
+
     // loadGLTF can run twice on the same Scene (preprocess pass, then the real load)
     m_instanceMaterialSets.clear();
     m_instanceMaterialSetData.clear();
@@ -643,9 +818,23 @@ Scene::Result Scene::loadGLTF(ProcessingInfo& processingInfo, const std::filesys
 
         meshTriangleCount += gltfPrim->indices->count / 3;
 
-        // just serialize the pointer values as identifier for the mesh
-        meshIdentifier +=
-            fmt::format("{},{},{},{},", meshAccessors.pos, meshAccessors.normal, meshAccessors.index, meshAccessors.tex);
+        if(m_config.contentDedup)
+        {
+          // content based identity: accessor data hashes instead of the pointer values. The
+          // primitive mode is part of the key so different modes never collide.
+          meshIdentifier += fmt::format("{:016x},{:016x},{:016x},{:016x},{};",
+                                        contentHashOf(static_cast<const cgltf_accessor*>(meshAccessors.pos), false),
+                                        contentHashOf(static_cast<const cgltf_accessor*>(meshAccessors.normal), false),
+                                        contentHashOf(static_cast<const cgltf_accessor*>(meshAccessors.index), true),
+                                        contentHashOf(static_cast<const cgltf_accessor*>(meshAccessors.tex), false),
+                                        uint32_t(gltfPrim->type));
+        }
+        else
+        {
+          // just serialize the pointer values as identifier for the mesh
+          meshIdentifier +=
+              fmt::format("{},{},{},{},", meshAccessors.pos, meshAccessors.normal, meshAccessors.index, meshAccessors.tex);
+        }
       }
 
       // The material set hash covers everything about the materials that the geometry

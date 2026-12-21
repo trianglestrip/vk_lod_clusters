@@ -32,6 +32,11 @@ struct StreamingConfig
   // ray tracing keeps positions in the persistent group blob and builds CLAS from them
   // (hybrid path, or to compare memory against rasterization)
   bool keepPersistentPositions = false;
+  // Sort each completed batch of device load requests coarse-LOD-first before consuming it.
+  // Coarser groups are one-shot requests (once resident they stop being requested), so finer
+  // groups are not starved; the sort only changes which groups win when a batch exceeds the
+  // per-frame load/transfer budget.
+  bool sortLoadsByLodLevel = true;
 
   uint32_t maxPerFrameLoadRequests   = 128;
   uint32_t maxPerFrameUnloadRequests = 1024;
@@ -99,6 +104,9 @@ struct StreamingStats
   uint64_t frameLoadStoredBytes = 0;
   uint32_t maxLoadCount         = 0;
   uint32_t maxUnloadCount       = 0;
+  // Number of entries in the last consumed load batch whose position changed due to
+  // coarse-LOD-first sorting (0 when disabled or no batch was processed).
+  uint32_t loadRequestsSorted   = 0;
 
   uint32_t couldNotAllocateGroup = 0;
   uint32_t couldNotAllocateClas  = 0;

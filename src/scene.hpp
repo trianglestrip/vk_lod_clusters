@@ -109,10 +109,17 @@ struct SceneConfig
   // triangle order optimization within a cluster, see `meshopt_optimizeMeshletLevel`
   uint32_t optimizeClustersLevel = 1;
 
+  // Deduplicate glTF meshes by the content of their vertex/index accessors instead of
+  // accessor pointer identity. Finds duplicates exported as separate accessors; costs one
+  // canonical read pass per unique accessor. default false
+  // (occupies the first reserved slot so the cache header layout stays unchanged)
+  bool contentDedup = false;
+
   // want to allow some binary compatibility with older cache files
   // safe to add new variables into this section as long as they are zeroed by default
-  uint32_t reservedData[12] = {};
+  uint32_t reservedData[11] = {};
 };
+static_assert(sizeof(SceneConfig) == 132, "SceneConfig layout changed, bump geometry/cache versions");
 
 // Per-mesh overrides of the simplification settings, loaded from a json file
 // (`SceneLoaderConfig::simplifyOverridesFile`). Each entry matches glTF mesh names with a

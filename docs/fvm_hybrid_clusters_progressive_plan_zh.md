@@ -1,6 +1,6 @@
 # FVM 兼容与超显存渐进式：在 vk_lod_clusters 上的扩展方案（设计草案）
 
-> 状态：设计草案（分支 `feature/fvm-clusters-progressive`），尚未实现。
+> 状态：设计草案（分支 `feature/fvm-clusters-progressive`），Phase 1 内容去重 + Phase 3 帧时预算/粗级优先加载已实现，其余未实现。
 > 基线：`nvpro-samples/vk_lod_clusters` commit `5da505b`（Apache-2.0）。
 > 相关文档：[`cluster_conversion_and_scheduling_zh.md`](cluster_conversion_and_scheduling_zh.md)（转换/调度现状与模型准入）、
 > [`streaming.md`](streaming.md)、[`lod_generation.md`](lod_generation.md)、[`raster_twopass_culling.md`](raster_twopass_culling.md)。
@@ -191,10 +191,10 @@ cmdPostTraversal / cmdEndFrame：宿主按优先级+预算消费 load/unload →
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | Phase 0（已完成） | fork、分支、构建修复（`USE_DLSS=OFF` 两个 include）、现状分析文档 | 本分支可编译（`build\Release\vk_lod_clusters.exe`） |
-| Phase 1 | 内容哈希去重 + 实例共享 DAG + 小件保留实例化路径 | 310k 实例/1 几何场景：元数据不随实例膨胀；帧时与全 cluster 路径对比 |
-| Phase 2 | tile + 材质集静态合并 → `clodBuild` → merged geometry + `sourceInstanceID` 映射 + 拾取 | 10w 唯一小网格合成场景：显存/帧时 ≤ 纯 cluster 路径；拾取/隐藏/隔离语义正确 |
-| Phase 3 | GPU 请求优先级桶 + AIMD 预算闭环（替换静态 quota） | 相机路径固定帧数：p95 帧时稳定；加载顺序符合优先级；无丢请求 |
-| Phase 4 | 超预算渐进细化（抬误差/降细度而非丢弃）+ pin 保护 + 异步传输 + 压力测试 | 256 MB 几何预算 / 8 MiB 传输下：无空洞、无 UAF、首帧可见、停留后细化到目标 LOD |
+| Phase 1（部分完成，2026-12-21） | **内容哈希去重（已完成，`--contentdedup`，默认关）** + 粗级优先加载排序（`--sortloads`，默认开）+ 合并规划器逻辑模块 + 实例共享 DAG + 小件保留实例化路径 | 内容去重已验证（重复 bunny 网格：2 几何→1 几何，cache 2.36 MB→1.18 MB）；GPU 实例共享 DAG 与 310k 场景对比待做 |
+| Phase 2（规划器完成，转换/渲染待接） | tile + 材质集静态合并 → `clodBuild` → merged geometry + `sourceInstanceID` 映射 + 拾取；`cluster_merge_planner` 已给出 `ClusterDag / InstanceOnly / MergeThenCluster / Skip` 决策与合并分组 | 10w 唯一小网格合成场景：显存/帧时 ≤ 纯 cluster 路径；拾取/隐藏/隔离语义正确 |
+| Phase 3（部分完成，2026-12-21） | **帧时闭环预算已完成**：`FrameBudgetController`（中位数 AIMD + 目标帧率死区 + 相机跳变突发 + 交互上限）驱动每帧 `loadQuota`/`transferQuotaBytes`（`--framebudget` 默认开，headless 保持静态限额确定性）；**粗级优先排序已完成**；GPU 请求优先级桶、`lodErrorScale` 接入遍历误差、请求溢出告警待做 | 相机路径固定帧数：p95 帧时稳定；加载顺序符合优先级；无丢请求 |
+| Phase 4（未开始） | 超预算渐进细化（抬误差/降细度而非丢弃）+ pin 保护 + 异步传输 + 压力测试 | 256 MB 几何预算 / 8 MiB 传输下：无空洞、无 UAF、首帧可见、停留后细化到目标 LOD |
 
 验收方法：
 - `--streaming 0`（全预载）与流式模式在静态相机下逐像素/逐统计对比（近似一致性）；

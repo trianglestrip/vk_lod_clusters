@@ -1634,6 +1634,9 @@ void LodClusters::uiSettingsStreaming()
     {
       PE::Checkbox("Freeze", &m_frameConfig.freezeStreaming);
 
+      PE::Checkbox("Sort loads coarse-LOD first", &m_streamingConfig.sortLoadsByLodLevel,
+                   "Sort each completed load batch so coarser LOD groups are loaded before finer ones");
+
       PE::InputIntClamped("Unload frame delay", (int*)&m_frameConfig.streamingAgeThreshold, 2, 1024, 1, 1,
                           ImGuiInputTextFlags_EnterReturnsTrue);
 
@@ -1651,6 +1654,18 @@ void LodClusters::uiSettingsStreaming()
                    "Allow asynchronous transfers to take multiple frames");
       ImGui::EndDisabled();
       PE::treePop();
+    }
+
+    PE::Checkbox("Adaptive frame budget", &m_useFrameBudget,
+                 "Adapt streaming load/transfer quotas to the measured frame time (disabled in headless mode)");
+    PE::SliderFloat("Budget target FPS", &m_frameBudgetTargetFps, 15.0f, 144.0f, "%.0f", 0,
+                    "Target frame rate of the AIMD budget controller");
+    {
+      const fvm::FrameBudgetState& budget = m_frameBudget.state();
+      PE::Text("Budget scale / p50", "%.2f / %.1f ms", budget.scale, budget.frameMsP50);
+      PE::Text("Budget load quota", "%u", budget.loadQuota);
+      PE::Text("Budget transfer quota", "%s", formatMemorySize(budget.transferQuotaBytes).c_str());
+      PE::Text("Budget LOD error scale", "%.2f", budget.lodErrorScale);
     }
 
     PE::end();
@@ -1782,6 +1797,14 @@ void LodClusters::uiSettingsStreaming()
                          formatMetric(stats.uncompletedLoadCount).c_str());
       ImGui::TableNextColumn();
       ImGui::TextColored(stats.uncompletedLoadCount ? warn_color : text_color, "%d %%", pctUncompleted);
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+
+      ImGui::Text("Last Loads Reordered");
+      ImGui::TableNextColumn();
+      ImGui::TextColored(text_color, "%s", formatMetric(stats.loadRequestsSorted).c_str());
+      ImGui::TableNextColumn();
+      ImGui::TextColored(text_color, "-");
       ImGui::TableNextRow();
       ImGui::TableNextColumn();
 

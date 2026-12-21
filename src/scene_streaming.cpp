@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <bit>
+#include <vector>
 #include <volk.h>
 #include <fmt/format.h>
 
@@ -454,6 +456,7 @@ void SceneStreaming::cmdBeginFrame(VkCommandBuffer         cmd,
   m_stats.frameLoadClusters    = 0;
   m_stats.frameLoadDeviceBytes = 0;
   m_stats.frameLoadStoredBytes = 0;
+  m_stats.loadRequestsSorted   = 0;
   // before anything can allocate, hand back the cached blas whose hold has expired
   releaseDeferredCachedBlasFrees(settings);
   m_framePatchCounts           = {};
@@ -770,6 +773,82 @@ uint32_t SceneStreaming::handleCompletedRequest(VkCommandBuffer      cmd,
     return INVALID_TASK_INDEX;
   }
 
+  // Coarse-lod-first priority for this request's batch of device load requests.
+  //
+  // `Scene::GroupInfo::lodLevel` counts up from the finest level: `clodBuild` starts at
+  // depth 0 for the clusters split from the original mesh and increments the depth with
+  // every simplification pass, `scene_cluster_lod.cpp` stores that depth as `lodLevel` and
+  // books `level == 0` as the high-detail clusters, and the always-resident lowest detail
+  // group is seeded from `lodLevels.back()` (level `lodLevelsCount - 1`, see
+  // `resetGeometryGroupAddresses`). The reverse-level mapping
+  // `backLodLoadedCount[lodLevelsCount - 1 - lodLevel]` (reverse index 0 == coarsest) agrees:
+  // larger `lodLevel` means coarser. Coarse-first therefore sorts by lodLevel descending.
+  //
+  // `request.loadGeometryGroups` points into the host-mapped readback buffer; the device has
+  // finished with it (see the top of this function) and this batch is consumed by the load
+  // loop below, so sorting the first `loadCount` entries in place is safe. The pointer is
+  // const only because the device was the original writer.
+  m_stats.loadRequestsSorted = 0;
+  if(m_config.sortLoadsByLodLevel && loadCount > 1)
+  {
+    GeometryGroup*             loadGeometryGroups = const_cast<GeometryGroup*>(request.loadGeometryGroups);
+    std::vector<GeometryGroup> originalLoadGeometryGroups(loadGeometryGroups, loadGeometryGroups + loadCount);
+
+    const size_t geometryCount = m_scene->getActiveGeometryCount();
+
+    // Entries with no key or out-of-range IDs are never dereferenced; they get the lowest
+    // priority and end up at the back of the batch, keeping their relative order.
+    auto getSortLodLevel = [&](const GeometryGroup& geometryGroup) -> int64_t {
+      if(geometryGroup.key == ~0ULL || geometryGroup.geometryID >= geometryCount)
+      {
+        return -1;
+      }
+      const Scene::GeometryView& sceneGeometry = m_scene->getActiveGeometry(geometryGroup.geometryID);
+      if(geometryGroup.groupID >= sceneGeometry.groupInfos.size())
+      {
+        return -1;
+      }
+      return int64_t(sceneGeometry.groupInfos[geometryGroup.groupID].lodLevel);
+    };
+
+    std::stable_sort(loadGeometryGroups, loadGeometryGroups + loadCount,
+                     [&](const GeometryGroup& lhs, const GeometryGroup& rhs) {
+                       const int64_t lhsLodLevel = getSortLodLevel(lhs);
+                       const int64_t rhsLodLevel = getSortLodLevel(rhs);
+                       if(lhsLodLevel != rhsLodLevel)
+                       {
+                         // larger lodLevel is coarser
+                         return lhsLodLevel > rhsLodLevel;
+                       }
+                       if(lhsLodLevel < 0)
+                       {
+                         // both invalid, keep their original relative order
+                         return false;
+                       }
+                       if(lhs.geometryID != rhs.geometryID)
+                       {
+                         return lhs.geometryID < rhs.geometryID;
+                       }
+                       return lhs.groupID < rhs.groupID;
+                     });
+
+    for(uint32_t g = 0; g < loadCount; g++)
+    {
+      if(loadGeometryGroups[g].geometryID != originalLoadGeometryGroups[g].geometryID
+         || loadGeometryGroups[g].groupID != originalLoadGeometryGroups[g].groupID)
+      {
+        m_stats.loadRequestsSorted++;
+      }
+    }
+  }
+
+  // the frame budget controller may lower the per-frame load count below the static limit,
+  // applied after the priority sort so the coarse requests at the front win
+  if(m_runtimeLoadQuota > 0)
+  {
+    loadCount = std::min(loadCount, m_runtimeLoadQuota);
+  }
+
   if(m_requiresClas)
   {
     if(m_config.usePersistentClasAllocator)
@@ -794,6 +873,7 @@ uint32_t SceneStreaming::handleCompletedRequest(VkCommandBuffer      cmd,
      || !m_debugFrameLimit)
   {
     // no work to do
+    m_stats.loadRequestsSorted = 0;
     m_requestsTaskQueue.releaseTaskIndex(popRequestIndex);
     return INVALID_TASK_INDEX;
   }
@@ -980,6 +1060,14 @@ uint32_t SceneStreaming::handleCompletedRequest(VkCommandBuffer      cmd,
     uint64_t               groupDeviceSize = groupInfo.getDeviceSize();
     uint64_t               groupClasSize   = 0;
     bool                   canAllocateClas = true;
+
+    // runtime transfer budget from the frame budget controller: the batch is sorted
+    // coarse-first, so stop here and let the remaining (finer) requests wait for a later frame
+    if(m_runtimeTransferQuotaBytes > 0 && transferBytes + groupInfo.sizeBytes > m_runtimeTransferQuotaBytes)
+    {
+      m_stats.uncompletedLoadCount += loadCount - g;
+      break;
+    }
 
     if(m_requiresClas)
     {

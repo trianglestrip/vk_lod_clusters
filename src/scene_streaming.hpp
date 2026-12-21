@@ -186,6 +186,14 @@ public:
   // statistics on streaming operations
   void getStats(StreamingStats& stats) const;
 
+  // Optional per-frame runtime budget supplied by the frame budget controller.
+  // Zero disables either limit and falls back to the configured static limits.
+  void setRuntimeBudget(uint32_t loadQuota, uint64_t transferQuotaBytes)
+  {
+    m_runtimeLoadQuota          = loadQuota;
+    m_runtimeTransferQuotaBytes = transferQuotaBytes;
+  }
+
   // per lod-level residency of the persistent geometries, aggregated over all geometries
   const StreamingResidentStats& getResidentStats() const { return m_residentStats; }
 
@@ -274,6 +282,9 @@ private:
   const Scene* m_scene     = nullptr;
 
   StreamingConfig m_config;
+  // runtime budget, see setRuntimeBudget(); 0 disables
+  uint32_t m_runtimeLoadQuota          = 0;
+  uint64_t m_runtimeTransferQuotaBytes = 0;
   bool            m_requiresClas;
   size_t          m_persistentGeometrySize;
   size_t          m_operationsSize;
